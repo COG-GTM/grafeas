@@ -302,25 +302,43 @@ func (pg *PgSQLStore) ListOccurrences(ctx context.Context, pID, filter, pageToke
 	if err != nil {
 		return nil, "", status.Error(codes.Internal, "Failed to list Occurrences from database")
 	}
-	count, err := pg.count(occurrenceCount, pID)
-	if err != nil {
-		return nil, "", status.Error(codes.Internal, "Failed to count Occurrences from database")
+	// The project-wide COUNT(*) dominates this call, so it runs on its own
+	// connection while the page is read and unmarshalled. It is started only
+	// after the page query, as before, so statement order (and therefore the
+	// snapshots and any synchronized seqscan start position the page query
+	// sees) is unchanged. Errors keep the sequential precedence: list, then
+	// count, then scan.
+	type countResult struct {
+		count int64
+		err   error
 	}
+	countCh := make(chan countResult, 1)
+	go func() {
+		count, err := pg.count(occurrenceCount, pID)
+		countCh <- countResult{count, err}
+	}()
 	var os []*pb.Occurrence
 	var lastId int64
+	var scanErr error
 	for rows.Next() {
 		var data string
-		err := rows.Scan(&lastId, &data)
-		if err != nil {
-			return nil, "", status.Error(codes.Internal, "Failed to scan Occurrences row")
+		if scanErr = rows.Scan(&lastId, &data); scanErr != nil {
+			break
 		}
 		var o pb.Occurrence
+		// The UnmarshalText error is not checked here (nor was it before);
+		// a row that fails to parse is returned as a partial Occurrence.
 		proto.UnmarshalText(data, &o)
-		if err != nil {
-			return nil, "", status.Error(codes.Internal, "Failed to unmarshal Occurrence from database")
-		}
 		os = append(os, &o)
 	}
+	cr := <-countCh
+	if cr.err != nil {
+		return nil, "", status.Error(codes.Internal, "Failed to count Occurrences from database")
+	}
+	if scanErr != nil {
+		return nil, "", status.Error(codes.Internal, "Failed to scan Occurrences row")
+	}
+	count := cr.count
 	if count == lastId {
 		return os, "", nil
 	}
