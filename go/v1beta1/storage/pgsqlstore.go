@@ -298,9 +298,16 @@ func (pg *PgSQLStore) GetOccurrence(ctx context.Context, pID, oID string) (*pb.O
 func (pg *PgSQLStore) ListOccurrences(ctx context.Context, pID, filter, pageToken string, pageSize int32) ([]*pb.Occurrence, string, error) {
 	var rows *sql.Rows
 	id := decryptInt64(pageToken, pg.paginationKey, 0)
+	rows, err := pg.DB.Query(listOccurrences, pID, id, pageSize)
+	if err != nil {
+		return nil, "", status.Error(codes.Internal, "Failed to list Occurrences from database")
+	}
 	// The project-wide COUNT(*) dominates this call, so it runs on its own
-	// connection while the page is fetched and unmarshalled. Errors keep the
-	// sequential precedence: list, then count, then scan.
+	// connection while the page is read and unmarshalled. It is started only
+	// after the page query, as before, so statement order (and therefore the
+	// snapshots and any synchronized seqscan start position the page query
+	// sees) is unchanged. Errors keep the sequential precedence: list, then
+	// count, then scan.
 	type countResult struct {
 		count int64
 		err   error
@@ -310,10 +317,6 @@ func (pg *PgSQLStore) ListOccurrences(ctx context.Context, pID, filter, pageToke
 		count, err := pg.count(occurrenceCount, pID)
 		countCh <- countResult{count, err}
 	}()
-	rows, err := pg.DB.Query(listOccurrences, pID, id, pageSize)
-	if err != nil {
-		return nil, "", status.Error(codes.Internal, "Failed to list Occurrences from database")
-	}
 	var os []*pb.Occurrence
 	var lastId int64
 	var scanErr error
