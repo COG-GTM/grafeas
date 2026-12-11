@@ -303,22 +303,21 @@ func (pg *MySQLStore) GetOccurrence(ctx context.Context, pID, oID string) (*pb.O
 func (pg *MySQLStore) ListOccurrences(ctx context.Context, pID, filter, pageToken string, pageSize int32) ([]*pb.Occurrence, string, error) {
 	var rows *sql.Rows
 	id := decryptInt64(pageToken, pg.paginationKey, 0)
-	var filter_query, query string
-	if filter != "" {
-		var fs MysqlFilterSql
-		filter_query = "AND " + fs.ParseFilter(filter, "")
-	} else {
-		filter_query = ""
+	filter_query, filter_args, err := mysqlFilterClause(filter, "")
+	if err != nil {
+		return nil, "", err
 	}
 	// apply the filter to the list:
-	query = fmt.Sprintf(mysqlListOccurrences, filter_query)
-	rows, err := pg.DB.Query(query, pID, id, pageSize)
+	query := fmt.Sprintf(mysqlListOccurrences, filter_query)
+	args := append(append([]interface{}{pID}, filter_args...), id, pageSize)
+	rows, err = pg.DB.Query(query, args...)
 	if err != nil {
 		return nil, "", status.Error(codes.Internal, "Failed to list Occurrences from database")
 	}
+	defer rows.Close()
 	// apply the filter to the count:
 	query = fmt.Sprintf(mysqlOccurrenceCount, filter_query)
-	count, err := pg.count(query, pID)
+	count, err := pg.count(query, append([]interface{}{pID}, filter_args...)...)
 	if err != nil {
 		return nil, "", status.Error(codes.Internal, "Failed to count Occurrences from database")
 	}
@@ -475,22 +474,21 @@ func (pg *MySQLStore) GetOccurrenceNote(ctx context.Context, pID, oID string) (*
 func (pg *MySQLStore) ListNotes(ctx context.Context, pID, filter, pageToken string, pageSize int32) ([]*pb.Note, string, error) {
 	var rows *sql.Rows
 	id := decryptInt64(pageToken, pg.paginationKey, 0)
-	var filter_query, query string
-	if filter != "" {
-		var fs MysqlFilterSql
-		filter_query = "AND " + fs.ParseFilter(filter, "")
-	} else {
-		filter_query = ""
+	filter_query, filter_args, err := mysqlFilterClause(filter, "")
+	if err != nil {
+		return nil, "", err
 	}
 	// apply the filter to the list
-	query = fmt.Sprintf(mysqlListNotes, filter_query)
-	rows, err := pg.DB.Query(query, pID, id, pageSize)
+	query := fmt.Sprintf(mysqlListNotes, filter_query)
+	args := append(append([]interface{}{pID}, filter_args...), id, pageSize)
+	rows, err = pg.DB.Query(query, args...)
 	if err != nil {
 		return nil, "", status.Error(codes.Internal, "Failed to list Notes from database")
 	}
+	defer rows.Close()
 	// apply the filter to the count
 	query = fmt.Sprintf(mysqlNoteCount, filter_query)
-	count, err := pg.count(query, pID)
+	count, err := pg.count(query, append([]interface{}{pID}, filter_args...)...)
 	if err != nil {
 		return nil, "", status.Error(codes.Internal, "Failed to count Notes from database")
 	}
@@ -528,18 +526,19 @@ func (pg *MySQLStore) ListNoteOccurrences(ctx context.Context, pID, nID, filter,
 	}
 	var rows *sql.Rows
 	id := decryptInt64(pageToken, pg.paginationKey, 0)
-	var filter_query, query string
-	if filter != "" {
-		var fs MysqlFilterSql
-		filter_query = "AND " + fs.ParseFilter(filter, "o.")
+	filter_query, filter_args, err := mysqlFilterClause(filter, "o.")
+	if err != nil {
+		return nil, "", err
 	}
-	query = fmt.Sprintf(mysqlListNoteOccurrences, filter_query)
-	rows, err := pg.DB.Query(query, pID, nID, id, pageSize)
+	query := fmt.Sprintf(mysqlListNoteOccurrences, filter_query)
+	args := append(append([]interface{}{pID, nID}, filter_args...), id, pageSize)
+	rows, err = pg.DB.Query(query, args...)
 	if err != nil {
 		return nil, "", status.Error(codes.Internal, "Failed to list Occurrences from database")
 	}
+	defer rows.Close()
 	query = fmt.Sprintf(mysqlNoteOccurrencesCount, filter_query)
-	count, err := pg.count(query, pID, nID)
+	count, err := pg.count(query, append([]interface{}{pID, nID}, filter_args...)...)
 	if err != nil {
 		return nil, "", status.Error(codes.Internal, "Failed to count Occurrences from database")
 	}
@@ -584,6 +583,20 @@ func MySCreateSourceString(user, password, host, dbName, SSLMode string) string 
 }
 
 // count returns the total number of entries for the specified query (assuming SELECT(*) is used)
+// mysqlFilterClause translates a list filter into an "AND ..." clause for the
+// list and count query templates, plus the values bound to its placeholders.
+func mysqlFilterClause(filter, dataPrefix string) (string, []interface{}, error) {
+	if filter == "" {
+		return "", nil, nil
+	}
+	var fs MysqlFilterSql
+	sql, args, err := fs.ParseFilter(filter, dataPrefix)
+	if err != nil {
+		return "", nil, status.Errorf(codes.InvalidArgument, "Invalid filter: %v", err)
+	}
+	return "AND " + sql, args, nil
+}
+
 func (pg *MySQLStore) count(query string, args ...interface{}) (int64, error) {
 	row := pg.DB.QueryRow(query, args...)
 	var count int64

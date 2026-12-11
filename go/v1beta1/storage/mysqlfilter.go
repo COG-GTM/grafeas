@@ -16,9 +16,6 @@ package storage
 
 import (
 	"fmt"
-	"log"
-	"strings"
-
 	"regexp"
 
 	syntax "github.com/grafeas/grafeas/cel"
@@ -27,148 +24,179 @@ import (
 	"github.com/grafeas/grafeas/go/filtering/parser"
 )
 
-//	var fs filterSql
-//	fmt.Println("\nsql:", fs.makeSql(expr))
+// mysqlFieldPattern is the allowlist for filter field names. Field names are
+// turned into JSON paths, which are bound as query parameters as well.
+var mysqlFieldPattern = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
 
+// mysqlDataColumns allowlists the JSON columns a filter may be applied to.
+var mysqlDataColumns = map[string]string{
+	"":   "data",
+	"o.": "o.data",
+}
+
+var mysqlComparisonOps = map[string]string{
+	operators.Equals:        "=",
+	operators.Greater:       ">",
+	operators.GreaterEquals: ">=",
+	operators.Less:          "<",
+	operators.LessEquals:    "<=",
+	operators.NotEquals:     "!=",
+}
+
+var mysqlLogicalOps = map[string]string{
+	operators.LogicalAnd: "AND",
+	operators.LogicalOr:  "OR",
+}
+
+var mysqlKindValues = map[string]int{
+	"VULNERABILITY": 1,
+	"BUILD":         2,
+	"IMAGE":         3,
+	"PACKAGE":       4,
+	"DEPLOYMENT":    5,
+	"DISCOVERY":     6,
+	"ATTESTATION":   7,
+	"INTOTO":        8,
+}
+
+var mysqlKindPattern = regexp.MustCompile(`kind=".*?"`)
+
+// MysqlFilterSql translates a filter expression into a parameterized SQL
+// condition. The generated SQL only contains fixed operators, the allowlisted
+// data column and "?" placeholders; every field path and constant from the
+// filter is returned separately as a query argument.
 type MysqlFilterSql struct {
-	selects     int
-	data_prefix string
+	column string
+	args   []interface{}
 }
 
-func (fs *MysqlFilterSql) sqlFromCall(func_name string, args []*syntax.Expr) string {
-
-	var sql_op string
-	switch func_name {
-	case operators.Equals:
-		sql_op = "="
-	case operators.Greater:
-		sql_op = ">"
-	case operators.GreaterEquals:
-		sql_op = ">="
-	case operators.Less:
-		sql_op = "<"
-	case operators.LessEquals:
-		sql_op = "<="
-	case operators.NotEquals:
-		sql_op = "!="
-	case operators.LogicalAnd:
-		sql_op = "AND"
-	case operators.LogicalOr:
-		sql_op = "OR"
-	case operators.Index:
-		sql_op = "["
-	default:
-		sql_op = ""
+func (fs *MysqlFilterSql) sqlFromCall(call *syntax.Expr_Call) (string, error) {
+	args := call.GetArgs()
+	if op, ok := mysqlLogicalOps[call.GetFunction()]; ok {
+		if len(args) != 2 {
+			return "", fmt.Errorf("operator %q expects 2 arguments", call.GetFunction())
+		}
+		left, err := fs.makeSql(args[0])
+		if err != nil {
+			return "", err
+		}
+		right, err := fs.makeSql(args[1])
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("(%s %s %s)", left, op, right), nil
 	}
-	var arg_names []string
-	for _, arg := range args {
-		arg_names = append(arg_names, fs.makeSql(arg))
+	if call.GetFunction() == operators.LogicalNot {
+		if len(args) != 1 {
+			return "", fmt.Errorf("operator %q expects 1 argument", call.GetFunction())
+		}
+		operand, err := fs.makeSql(args[0])
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("(NOT %s)", operand), nil
 	}
-	if sql_op == "[" {
-		return fmt.Sprintf("%s[%s]", arg_names[0], arg_names[1])
-	} else if sql_op != "" {
-		return fmt.Sprintf("(%s %s %s)", arg_names[0], sql_op, arg_names[1])
-	} else {
-		return fmt.Sprintf("%s(%s)", func_name, strings.Join(arg_names, ", "))
+	if op, ok := mysqlComparisonOps[call.GetFunction()]; ok {
+		if len(args) != 2 {
+			return "", fmt.Errorf("operator %q expects 2 arguments", call.GetFunction())
+		}
+		left, err := fs.makeOperand(args[0])
+		if err != nil {
+			return "", err
+		}
+		right, err := fs.makeOperand(args[1])
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("(%s %s %s)", left, op, right), nil
 	}
+	return "", fmt.Errorf("unsupported operator or function %q in filter", call.GetFunction())
 }
 
-func (fs *MysqlFilterSql) sqlFromSelect(select_node syntax.Expr_Select) string {
-	operand := fs.makeSql(select_node.GetOperand())
-	field := select_node.GetField()
-	return fmt.Sprintf("%s.%s", operand, field)
-}
-
-func (fs *MysqlFilterSql) getConstantValue(const_expr syntax.Constant) string {
-
-	switch const_expr.GetConstantKind().(type) {
-	case *syntax.Constant_Int64Value:
-		return fmt.Sprintf("%d", const_expr.GetInt64Value())
-	case *syntax.Constant_Uint64Value:
-		return fmt.Sprintf("%d", const_expr.GetUint64Value())
-	case *syntax.Constant_DoubleValue:
-		return fmt.Sprintf("%f", const_expr.GetDoubleValue())
-	case *syntax.Constant_StringValue:
-		return fmt.Sprintf("\"%s\"", const_expr.GetStringValue())
-	}
-	return "NO CONST"
-}
-
-func (fs *MysqlFilterSql) makeSql(node *syntax.Expr) string {
-	//log.Println("depth: ", fs.depth, "node:", node)
+// fieldPath returns the dotted path of an identifier or field selection,
+// rejecting any name that is not on the allowlist.
+func fieldPath(node *syntax.Expr) (string, error) {
 	switch node.GetExprKind().(type) {
-	case *syntax.Expr_CallExpr:
-		func_node := *node.GetCallExpr()
-		return fs.sqlFromCall(func_node.Function, func_node.Args)
-	case *syntax.Expr_SelectExpr:
-		select_node := *node.GetSelectExpr()
-		fs.selects++
-		ret_str := fs.sqlFromSelect(select_node)
-		fs.selects--
-		if fs.selects == 0 {
-			return fs.data_prefix + "data->'$." + ret_str + "'"
-		} else {
-			return ret_str
-		}
 	case *syntax.Expr_IdentExpr:
-		i_expr := *node.GetIdentExpr()
-		// I'm not entirely sure this is the right thing here.
-		// We'll see though.
-		if fs.selects > 0 {
-			return i_expr.Name
-		} else {
-			return fs.data_prefix + "data->'$." + i_expr.Name + "'"
+		name := node.GetIdentExpr().GetName()
+		if !mysqlFieldPattern.MatchString(name) {
+			return "", fmt.Errorf("invalid field name %q in filter", name)
 		}
-	case *syntax.Expr_ConstExpr:
-		c_expr := *node.GetConstExpr()
-		return fs.getConstantValue(c_expr)
+		return name, nil
+	case *syntax.Expr_SelectExpr:
+		sel := node.GetSelectExpr()
+		if !mysqlFieldPattern.MatchString(sel.GetField()) {
+			return "", fmt.Errorf("invalid field name %q in filter", sel.GetField())
+		}
+		operand, err := fieldPath(sel.GetOperand())
+		if err != nil {
+			return "", err
+		}
+		return operand + "." + sel.GetField(), nil
 	}
-
-	return "NO SQL"
-
+	return "", fmt.Errorf("unsupported field expression in filter")
 }
 
-func (fs *MysqlFilterSql) ParseFilter(filter string, data_prefix string) string {
-
-	fs.data_prefix = data_prefix
-
-	// log.Println(filter)
-	// replace string value for kind with integer
-	kindPattern := `kind=".*?"`
-	re := regexp.MustCompile(kindPattern)
-	indices := re.FindStringIndex(filter)
-	if indices != nil {
-		int_val := 0
-		switch filter[indices[0]+6 : indices[1]-1] {
-		case "VULNERABILITY":
-			int_val = 1
-		case "BUILD":
-			int_val = 2
-		case "IMAGE":
-			int_val = 3
-		case "PACKAGE":
-			int_val = 4
-		case "DEPLOYMENT":
-			int_val = 5
-		case "DISCOVERY":
-			int_val = 6
-		case "ATTESTATION":
-			int_val = 7
-		case "INTOTO":
-			int_val = 8
+// makeOperand renders one side of a comparison: a field or a constant.
+func (fs *MysqlFilterSql) makeOperand(node *syntax.Expr) (string, error) {
+	switch node.GetExprKind().(type) {
+	case *syntax.Expr_IdentExpr, *syntax.Expr_SelectExpr:
+		path, err := fieldPath(node)
+		if err != nil {
+			return "", err
 		}
-		filter = filter[:indices[0]+5] + fmt.Sprintf("%d", int_val) + filter[indices[1]:]
-		// log.Println(filter)
+		fs.args = append(fs.args, "$."+path)
+		return fmt.Sprintf("JSON_EXTRACT(%s, ?)", fs.column), nil
+	case *syntax.Expr_ConstExpr:
+		c := node.GetConstExpr()
+		switch c.GetConstantKind().(type) {
+		case *syntax.Constant_Int64Value:
+			fs.args = append(fs.args, c.GetInt64Value())
+		case *syntax.Constant_Uint64Value:
+			fs.args = append(fs.args, c.GetUint64Value())
+		case *syntax.Constant_DoubleValue:
+			fs.args = append(fs.args, c.GetDoubleValue())
+		case *syntax.Constant_StringValue:
+			fs.args = append(fs.args, c.GetStringValue())
+		default:
+			return "", fmt.Errorf("unsupported constant in filter")
+		}
+		return "?", nil
 	}
-	s := common.NewStringSource(filter, "urlParam") // function
-	result, err := parser.Parse(s)
+	return "", fmt.Errorf("unsupported comparison operand in filter")
+}
+
+func (fs *MysqlFilterSql) makeSql(node *syntax.Expr) (string, error) {
+	if call, ok := node.GetExprKind().(*syntax.Expr_CallExpr); ok {
+		return fs.sqlFromCall(call.CallExpr)
+	}
+	return "", fmt.Errorf("filter must be a comparison or a logical expression")
+}
+
+// ParseFilter translates filter into a SQL condition for the JSON column
+// selected by data_prefix ("" or "o.") and returns the values to bind to the
+// condition's placeholders, in order.
+func (fs *MysqlFilterSql) ParseFilter(filter string, data_prefix string) (string, []interface{}, error) {
+	column, ok := mysqlDataColumns[data_prefix]
+	if !ok {
+		return "", nil, fmt.Errorf("invalid data prefix %q", data_prefix)
+	}
+	fs.column = column
+	fs.args = nil
+
+	// Kinds are stored as their enum number, so replace kind="NAME" with the
+	// matching integer before parsing.
+	if indices := mysqlKindPattern.FindStringIndex(filter); indices != nil {
+		kind := mysqlKindValues[filter[indices[0]+6:indices[1]-1]]
+		filter = filter[:indices[0]+5] + fmt.Sprintf("%d", kind) + filter[indices[1]:]
+	}
+	result, parseErrs := parser.Parse(common.NewStringSource(filter, "urlParam"))
+	if parseErrs != nil {
+		return "", nil, fmt.Errorf("invalid filter: %s", parseErrs.GetErrors()[0].Message)
+	}
+	sql, err := fs.makeSql(result.Expr)
 	if err != nil {
-		log.Println(err)
-		return ""
+		return "", nil, err
 	}
-	// log.Println(result.Expr.GetCallExpr().Args[1].GetCallExpr().Args[0].GetIdentExpr().Name)
-	// log.Println(result.Expr)
-	sql := fs.makeSql(result.Expr)
-	//log.Println(sql)
-	return sql
+	return sql, fs.args, nil
 }
