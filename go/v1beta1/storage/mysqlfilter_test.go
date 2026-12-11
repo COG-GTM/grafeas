@@ -52,6 +52,17 @@ func TestParseFilterBindsInjectedString(t *testing.T) {
 	}
 }
 
+func TestParseFilterSyntaxErrorIsBounded(t *testing.T) {
+	var fs storage.MysqlFilterSql
+	_, _, err := fs.ParseFilter(strings.Repeat("=", 2000), "")
+	if err == nil {
+		t.Fatal("ParseFilter accepted a malformed filter")
+	}
+	if len(err.Error()) > 1000 {
+		t.Errorf("syntax error message is %d bytes; want it independent of filter length", len(err.Error()))
+	}
+}
+
 func TestParseFilterRejectsUnsupportedInput(t *testing.T) {
 	for _, filter := range []string{
 		`sleep(10)`,

@@ -192,7 +192,7 @@ func (fs *MysqlFilterSql) ParseFilter(filter string, data_prefix string) (string
 	}
 	result, parseErrs := parser.Parse(common.NewStringSource(filter, "urlParam"))
 	if parseErrs != nil {
-		return "", nil, fmt.Errorf("invalid filter: %v", parseErrs)
+		return "", nil, fmt.Errorf("invalid filter: %s", parseErrs.GetErrors()[0].Message)
 	}
 	sql, err := fs.makeSql(result.Expr)
 	if err != nil {
