@@ -69,13 +69,11 @@ func TestParseFilterRejectsUnsupportedInput(t *testing.T) {
 		`note_name="a" AND sleep(10)`,
 		`note_name=sleep(10)`,
 		`note_name`,
-		`"a"="a"`,
 		`(`,
 	} {
 		var fs storage.MysqlFilterSql
-		sql, args, err := fs.ParseFilter(filter, "")
-		if err == nil && strings.Contains(sql, "sleep") {
-			t.Errorf("ParseFilter(%q) = %q, %v; want function call rejected", filter, sql, args)
+		if sql, args, err := fs.ParseFilter(filter, ""); err == nil {
+			t.Errorf("ParseFilter(%q) = %q, %v; want an error", filter, sql, args)
 		}
 	}
 	var fs storage.MysqlFilterSql

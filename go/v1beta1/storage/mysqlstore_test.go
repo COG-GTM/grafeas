@@ -147,12 +147,14 @@ func TestMySQLListFilterInjection(t *testing.T) {
 }
 
 func TestMySQLListRejectsInvalidFilter(t *testing.T) {
-	s, d := newRecordingStore(t)
-	_, _, err := s.ListNotes(context.Background(), "p1", `note_name="a" OR sleep(10)`, "", 10)
-	if status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("ListNotes error = %v, want InvalidArgument", err)
-	}
-	if q := d.recorded(); len(q) != 0 {
-		t.Errorf("queries were run for an invalid filter: %v", q)
+	for _, filter := range []string{`note_name="a" OR sleep(10)`, `note_name`, `(`} {
+		s, d := newRecordingStore(t)
+		_, _, err := s.ListNotes(context.Background(), "p1", filter, "", 10)
+		if status.Code(err) != codes.InvalidArgument {
+			t.Errorf("ListNotes(%q) error = %v, want InvalidArgument", filter, err)
+		}
+		if q := d.recorded(); len(q) != 0 {
+			t.Errorf("queries were run for invalid filter %q: %v", filter, q)
+		}
 	}
 }
