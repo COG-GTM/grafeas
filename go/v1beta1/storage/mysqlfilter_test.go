@@ -19,6 +19,7 @@ func TestParseFilter(t *testing.T) {
 			[]interface{}{"$.resource.uri", "u", "$.kind", int64(2)}},
 		{`create_time>=10 OR NOT name!="a"`, "", `((JSON_EXTRACT(data, ?) >= ?) OR (NOT (JSON_EXTRACT(data, ?) != ?)))`,
 			[]interface{}{"$.create_time", int64(10), "$.name", "a"}},
+		{`build_options.$tier="gold"`, "", `(JSON_EXTRACT(data, ?) = ?)`, []interface{}{"$.build_options.$tier", "gold"}},
 	}
 	for _, tt := range tests {
 		var fs storage.MysqlFilterSql

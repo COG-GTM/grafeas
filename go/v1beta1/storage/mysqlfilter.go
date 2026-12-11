@@ -26,7 +26,7 @@ import (
 
 // mysqlFieldPattern is the allowlist for filter field names. Field names are
 // turned into JSON paths, which are bound as query parameters as well.
-var mysqlFieldPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+var mysqlFieldPattern = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
 
 // mysqlDataColumns allowlists the JSON columns a filter may be applied to.
 var mysqlDataColumns = map[string]string{
